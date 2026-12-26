@@ -11,6 +11,7 @@ from nonebot.message import event_preprocessor
 from src.utils.group_message_claims import GroupMessageClaims
 from src.utils.identity import IdentityStore
 from src.utils.qq_official_config import QQCoexistenceConfig
+from src.utils.waves import RELAY_CONFIG, gscore_command
 
 
 def message_text(bot: Bot, event: GroupMessageEvent) -> str | None:
@@ -27,6 +28,9 @@ def message_text(bot: Bot, event: GroupMessageEvent) -> str | None:
     if "/" in bot.config.command_start and content.startswith("/"):
         content = content[1:].lstrip()
     if not content:
+        return None
+    # GsCore 群消息由 waves 在专线写入前仲裁，避免原生规则提前认领。
+    if gscore_command(content) and RELAY_CONFIG.is_file():
         return None
     # 官方身份查询不能被没有该接口的 OneBot 提前认领，保留配置的命令前缀。
     for prefix in bot.config.command_start | {""}:
