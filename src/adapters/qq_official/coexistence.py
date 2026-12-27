@@ -32,6 +32,13 @@ def message_text(bot: Bot, event: GroupMessageEvent) -> str | None:
     # GsCore 群消息由 waves 在专线写入前仲裁，避免原生规则提前认领。
     if gscore_command(content) and RELAY_CONFIG.is_file():
         return None
+    # 只发「音卡」并带引用时没有独立正文，也由 waves 在实际投递前统一判重。
+    if content.removeprefix("/").lstrip() == "音卡" and (
+        getattr(event, "reply", None)
+        or (getattr(event, "qq_official", False) and getattr(bot.source, "message_type", None) == 103)
+    ):
+        if gscore_command("音卡 请解释引用的消息") and RELAY_CONFIG.is_file():
+            return None
     # 官方身份查询不能被没有该接口的 OneBot 提前认领，保留配置的命令前缀。
     for prefix in bot.config.command_start | {""}:
         if content.startswith(prefix):

@@ -86,7 +86,11 @@ def gscore_command(text: str, group: int | None = None, app: str | None = None) 
     if text.startswith("音卡"):
         import unicodedata
 
-        if len(text) > 512 or any(unicodedata.category(c).startswith("C") for c in text):
+        # 此处只做传输校验。是否允许长问题和多行正文由网关按群授权决定。
+        text = text.replace("\r\n", "\n")
+        if len(text) > 4096 or any(
+            c != "\n" and unicodedata.category(c).startswith(("C", "Zl", "Zp")) for c in text
+        ):
             return ""
         rules = _load_rules()
         if rules is None:
@@ -100,8 +104,7 @@ def gscore_command(text: str, group: int | None = None, app: str | None = None) 
             return ""
         if re.fullmatch(r"音卡\s+(?:帮助|help)", text, re.I):
             return ""
-        match = re.fullmatch(r"音卡[\s,，、:：!！]*([^\r\n]*)", text)
-        query = match[1].strip() if match else ""
+        query = re.sub(r"^[\s,，、:：!！]+", "", text[2:]).strip()
         if not query or re.match(r"帮助[a-z]", query, re.I):
             return ""
         return text

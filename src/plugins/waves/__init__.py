@@ -24,21 +24,35 @@ from .relay import replies
 _QQ_IMAGE_SUFFIXES = (".qq.com", ".qq.com.cn", ".qpic.cn", ".gtimg.cn")
 
 
-def _question_text(event):
+def _question_text(event, quote=None):
     text = event.get_plaintext()
     if not text.strip().removeprefix("/").lstrip().startswith("音卡"):
         return text
-    if not any(s.type == "image" for s in getattr(event, "message", ())):
+    if not quote and not any(s.type == "image" for s in getattr(event, "message", ())):
         return text
-    # QQ 图文消息可能把唤醒词、图片和问题分行排版。
-    text = " ".join(text.replace("\r", " ").replace("\n", " ").split())
-    if text.removeprefix("/").lstrip() == "音卡":
+    # QQ 图文消息可能把唤醒词、图片和问题分行排版，只折叠唤醒词后的分隔行。
+    text = re.sub(r"^音卡 *(?:\r?\n *)+", "音卡 ", text.strip().removeprefix("/").lstrip())
+    if text == "音卡":
+        if quote:
+            return text + " 请解释引用的消息"
         return text + " 请描述图片内容"
     return text
 
 
 def _bot_app(bot: Bot) -> str:
     return str(bot.app_id) if isinstance(bot, QQCompatBot) else str(bot.self_id)
+
+
+def _nickname(event: MessageEvent) -> str:
+    # 展示名只取本次消息的群名片或昵称。账号、权限和防重一律仍用原始标识。
+    sender = getattr(event, "sender", None)
+    for field in ("card", "nickname"):
+        value = getattr(sender, field, None)
+        if isinstance(value, str):
+            name = "".join(c for c in value if c.isprintable()).strip()
+            if name:
+                return name[:64]
+    return ""
 
 
 def _is_group_event(bot: Bot, event: MessageEvent) -> bool:
@@ -84,10 +98,94 @@ def _valid_qq_image_url(url) -> str | None:
     return parsed.geturl()
 
 
-def _extract_media(bot: Bot, event: MessageEvent, app: str) -> list[str] | None:
+def _official_quote(source):
+    # 已展开的引用优先。QQ 也可能只返回一个匿名元素，或只在元素上给出索引。
+    reply = getattr(source, "reply", None)
+    if reply is None and getattr(source, "message_type", None) != 103:
+        return None
+    scene = getattr(source, "message_scene", None)
+    ext = getattr(scene, "ext", None) or ()
+    refs = [s.removeprefix("ref_msg_idx=") for s in ext if s.startswith("ref_msg_idx=")]
+    if len(refs) > 1 or (refs and not refs[0]):
+        raise ValueError("引用索引不唯一")
+    ref = refs[0] if refs else None
+    elements = [reply] if reply is not None else getattr(source, "msg_elements", None) or []
+    if len(elements) == 1:
+        item = elements[0]
+        mid = getattr(item, "msg_idx", None)
+        if ref and mid and ref != mid:
+            raise ValueError("引用索引不匹配")
+        if mid or ref:
+            return mid or ref, item
+        # 103 明确标识引用。缺少原始索引时仅在本条事件内关联，不指向其他人的历史消息。
+        current = getattr(source, "id", None)
+        if getattr(source, "message_type", None) == 103 and isinstance(current, str) and current:
+            return "qq.quote." + hashlib.sha256(current.encode()).hexdigest(), item
+    matches = [item for item in elements if ref and item.msg_idx == ref]
+    if len(matches) == 1:
+        return ref, matches[0]
+    raise ValueError("引用索引不匹配")
+
+
+def _extract_quote(bot: Bot, event: MessageEvent) -> dict | None:
+    if isinstance(bot, QQCompatBot):
+        match = _official_quote(bot.source)
+        if match is None:
+            return None
+        mid, quoted = match
+        text = quoted.content
+        urls = [a.url for a in quoted.attachments or [] if a.content_type.startswith("image/")]
+    else:
+        reply = getattr(event, "reply", None)
+        if reply is None:
+            return None
+        group = getattr(reply, "group_id", None)
+        if reply.message_type != "group" or (group is not None and str(group) != str(event.group_id)):
+            raise ValueError("引用来自其他会话")
+        mid = str(reply.message_id)
+        text = "".join(s.data["text"] for s in reply.message if s.type == "text")
+        urls = [s.data.get("url") for s in reply.message if s.type == "image"]
+    if not isinstance(mid, str) or not re.fullmatch(r"[!-~]{1,256}", mid):
+        raise ValueError("无效引用 ID")
+    images = []
+    for raw in urls:
+        if not (url := _valid_qq_image_url(raw)):
+            raise ValueError("无效引用图片")
+        images.append(url)
+    text = text.strip()
+    if len(text) > 4096:
+        text = text[:4095] + "…"
+    if not text and not images:
+        raise ValueError("引用没有可读的文字或图片")
+    return {"id": mid, "text": text, "images": images}
+
+
+def _official_parts(source, quoted: bool):
+    parts = source.get_message()
+    if not quoted:
+        return parts
+    # QQCompatBot 省略原生 mention_user，SDK 在引用缺少 author 时可能保留它。
+    # 只略过已验证引用开头的一次自动提及。不改变原始事件、收件人或 @ 机器人的判定。
+    for i, part in enumerate(parts):
+        if part.type == "text" and not getattr(part, "data", {}).get("text", "").strip():
+            continue
+        if part.type == "mention_user":
+            uid = part.data.get("user_id")
+            match = _official_quote(source)
+            if not match:
+                return parts
+            author = getattr(match[1], "author", None)
+            ids = {getattr(author, key, None) for key in ("id", "member_openid", "user_openid")} - {None, ""}
+            if uid and uid != "all" and (not ids or uid in ids):
+                return parts[i + 1 :]
+        break
+    return parts
+
+
+def _extract_media(bot: Bot, event: MessageEvent, app: str, *, quoted: bool = False) -> list[str] | None:
     parts = getattr(event, "message", ())
     if isinstance(bot, QQCompatBot):
-        source = bot.source.get_message()
+        source = _official_parts(bot.source, quoted)
         if any(s.type not in ("text", "image") for group_parts in (source, parts) for s in group_parts):
             return None
         original: list[str] = []
@@ -284,6 +382,34 @@ def _directed_at_self(bot: Bot, event: MessageEvent) -> bool:
     )
 
 
+def _official_receipt(store, app: str, internal_id: int) -> str | None:
+    # QQCompatBot.reply_id 返回内部编号。只按本账号和已发送消息的作用域反查真实平台 ID。
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT openid FROM identities WHERE id=? AND app_id=? AND scope='sent-message'",
+            (internal_id, app),
+        ).fetchone()
+    if row and isinstance(row[0], str) and re.fullmatch(r"[!-~]{1,256}", row[0]):
+        return row[0]
+    return None
+
+
+async def _deliver_reply(bot: Bot, event: MessageEvent, request: dict, message) -> str | None:
+    app = request["app"]
+    if _bot_app(bot) != app or getattr(event, "group_id", None) != request["group"] or not inkar_push.is_active(app):
+        return None
+    try:
+        result = await bot.send(event, message)
+        mid = inkar_push._parse_onebot_receipt(result)
+        if mid is not None and isinstance(bot, QQCompatBot):
+            return await asyncio.to_thread(_official_receipt, bot.identities, app, int(mid))
+        return mid
+    except Exception as exc:
+        # 发送或回执状态不明时不重试，也不把请求 ID 当作成功回执。
+        logger.warning("GsCore 被动回复未确认 ({})", type(exc).__name__)
+        return None
+
+
 def _claim_gscore_delivery(
     *,
     group_id: int,
@@ -377,8 +503,9 @@ def _claim_gscore_delivery(
 
 async def _relay_messages(bot: Bot, event: MessageEvent, request: dict):
     enabled, window, wait = _coexistence_settings()
+    deliver = functools.partial(_deliver_reply, bot, event, request) if request["text"].startswith("音卡") else None
     if not enabled or request["group"] is None:
-        async for part in replies(request):
+        async for part in replies(request, deliver=deliver):
             yield part
         return
 
@@ -419,7 +546,7 @@ async def _relay_messages(bot: Bot, event: MessageEvent, request: dict):
             await asyncio.sleep(max(0, min(wait, window) - (time.time() - received)))
             if not await asyncio.to_thread(claim, probe=True):
                 return
-        async for part in replies(request, before_write=before_write):
+        async for part in replies(request, before_write=before_write, deliver=deliver):
             yield part
     except asyncio.CancelledError:
         # to_thread 正在等待 SQLite 时，取消协程不会自动取消后台工作。
@@ -444,24 +571,34 @@ async def is_gscore(bot: Bot, event: MessageEvent, state: T_State) -> bool:
     if not RELAY_CONFIG.is_file():
         return False
     is_group = _is_group_event(bot, event)
+    quote = None
+    if is_group and event.get_plaintext().strip().removeprefix("/").lstrip().startswith("音卡"):
+        try:
+            quote = _extract_quote(bot, event)
+        except ValueError as exc:
+            logger.warning("音卡引用未转发：{}", exc)
+            return False
+    text = _question_text(event, quote)
     if isinstance(bot, QQCompatBot):
         group = bot.group_id if is_group else 0
         if is_group and group <= 0:
             return False
         app = _bot_app(bot)
-        command = gscore_command(_question_text(event), group, app)
+        command = gscore_command(text, group, app)
         if not command:
             return False
         if command.startswith("音卡"):
             if not is_group or str(bot.native.self_id) != app or getattr(event, "group_id", 0) != bot.group_id:
                 return False
-        images = _extract_media(bot, event, app)
+        images = _extract_media(bot, event, app, quoted=quote is not None)
         if images is None:
             return False
         state["gscore_is_group"] = is_group
         state["gscore_group"] = group if is_group else None
         state["gscore_command"] = command
         state["gscore_images"] = images
+        if quote:
+            state["gscore_quote"] = quote
         return True
     group = event.group_id if is_group else 0
     if is_group and group <= 0:
@@ -472,7 +609,6 @@ async def is_gscore(bot: Bot, event: MessageEvent, state: T_State) -> bool:
     app = _bot_app(bot)
     parts = getattr(event, "message", ())
     has_foreign_at = any(s.type == "at" and str(getattr(s, "data", {}).get("qq", "")) != app for s in parts)
-    text = _question_text(event)
     command = "" if has_foreign_at else gscore_command(text, group, app)
     if not command:
         # 普通群聊和其他命令不查身份库。只有可能触发原生音卡的副本才查询本群在线官机。
@@ -493,6 +629,8 @@ async def is_gscore(bot: Bot, event: MessageEvent, state: T_State) -> bool:
     state["gscore_group"] = group if is_group else None
     state["gscore_command"] = command
     state["gscore_images"] = images
+    if quote:
+        state["gscore_quote"] = quote
     return True
 
 
@@ -512,9 +650,16 @@ async def forward(bot: Bot, event: MessageEvent, state: T_State):
         "group": group,
         "message": str(bot.source.id) if official else str(event.message_id),
         "text": state["gscore_command"],
-        "to_me": bot.source.is_tome() if official else event.is_tome(),
         "images": images,
     }
+    if group and request["text"].startswith("音卡"):
+        request.update(v=2, protocol="official" if official else "onebot", at_bot=_directed_at_self(bot, event))
+        if nickname := _nickname(event):
+            request["nickname"] = nickname
+    else:
+        request["to_me"] = bot.source.is_tome() if official else event.is_tome()
+    if quote := state.get("gscore_quote"):
+        request["quote"] = quote
     try:
         async for message in _relay_messages(bot, event, request):
             if not inkar_push.is_active(request["app"]):
